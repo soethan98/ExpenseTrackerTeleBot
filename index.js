@@ -1,7 +1,6 @@
 import 'dotenv/config';
 import express, { json } from 'express';
 import TelegramBot from 'node-telegram-bot-api';
-import { Groq } from 'groq-sdk';
 import { Client } from '@notionhq/client';
 
 const app = express();
@@ -10,48 +9,15 @@ app.use(json());
 // Initialize clients
 const bot = new TelegramBot(process.env.TELEGRAM_BOT_TOKEN);
 const notion = new Client({ auth: process.env.NOTION_TOKEN });
-const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
 
 
 // Available categories in your Notion database
 const AVAILABLE_CATEGORIES = [
-  'Transportation', 'Phone Bills', 'Present', 'Electric Bill', 'Gas',
+  'Transportation', 'Phone Bills', 'Present', 'Electric Bill',
   'Medical', 'Utilities', 'Kitchen ware', 'Electronic', 'Trip',
   'Entertainment', 'House Rent', 'Tax', 'Home', 'Clothing',
-  'Beauty', 'Foods', 'Groceries', 'Education', 'Book',
-  'Laundry', 'Internet', 'Investment', 'Subscriptions', 'Clothe', 'Badminton'
+  'Beauty', 'Foods', 'Groceries', 'Education', 'Internet', 'Investment', 'Subscriptions', 'Sports'
 ];
-
-async function categorizeExpense(description) {
-  try {
-    const prompt = `You are an expense categorizer. Given a description, choose the most appropriate category from this list:
-${AVAILABLE_CATEGORIES.join(', ')}
-
-Description: "${description}"
-
-Respond with ONLY the category name, nothing else. Choose the single most appropriate category.`;
-
-    const completion = await groq.chat.completions.create({
-      messages: [{ role: 'user', content: prompt }],
-      model: 'llama-3.3-70b-versatile',
-      temperature: 0.3,
-      max_tokens: 50
-    });
-
-    const category = completion.choices[0]?.message?.content?.trim();
-
-    // Verify the category is valid
-    if (AVAILABLE_CATEGORIES.includes(category)) {
-      return category;
-    }
-
-    // Default fallback
-    return 'Foods';
-  } catch (error) {
-    console.error('Error with Groq AI:', error);
-    return 'Foods'; // Default fallback
-  }
-}
 
 // Parse various date formats
 function parseDate(dateStr) {
@@ -230,84 +196,183 @@ async function updateNotionEntry(pageId, newTotal) {
   }
 }
 
+// ---------- Category picker ----------
+//
+// Stateless design: the picker is sent as a *reply* to the user's expense
+// message. When a button is tapped, Telegram gives us the picker message,
+// which includes the original message in `reply_to_message`. We re-parse
+// that text, so nothing has to be kept in memory while the server sleeps.
+
+const CATEGORY_PREFIX = 'cat|';
+const CANCEL_DATA = 'cancel';
+const BUTTONS_PER_ROW = 3;
+
+function buildCategoryKeyboard() {
+  const rows = [];
+  for (let i = 0; i < AVAILABLE_CATEGORIES.length; i += BUTTONS_PER_ROW) {
+    rows.push(
+      AVAILABLE_CATEGORIES.slice(i, i + BUTTONS_PER_ROW).map(name => ({
+        text: name,
+        callback_data: `${CATEGORY_PREFIX}${name}`
+      }))
+    );
+  }
+  rows.push([{ text: '❌ Cancel', callback_data: CANCEL_DATA }]);
+  return { inline_keyboard: rows };
+}
+
+// Unix timestamp (seconds) -> YYYY-MM-DD in the server's local time zone (set TZ env var)
+function toISODate(unixSeconds) {
+  const d = new Date(unixSeconds * 1000);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+// Date for an expense: explicit date if given, otherwise the day the message was sent
+function resolveDate(expense, msg) {
+  return expense.customDate || toISODate(msg.date);
+}
+
+// Add the amount to an existing Notion entry and build the reply text
+async function addToExisting(existing, expense) {
+  const currentAmount = existing.properties.Total?.number || 0;
+  const newTotal = currentAmount + expense.amount;
+  const category = existing.properties.Category?.select?.name;
+
+  const success = await updateNotionEntry(existing.id, newTotal);
+  if (!success) return '❌ Failed to update Notion. Please try again.';
+
+  return (
+    `✅ Updated!\n` +
+    `📝 ${expense.description}\n` +
+    (category ? `🏷️ ${category}\n` : '') +
+    `💰 +$${expense.amount.toFixed(2)} → $${newTotal.toFixed(2)} total`
+  );
+}
+
 async function handleMessage(msg) {
   const chatId = msg.chat.id;
-  const text = msg.text;
 
   // Parse the expense
-  const expense = parseExpense(text);
+  const expense = parseExpense(msg.text);
 
   if (!expense) {
-    bot.sendMessage(chatId, '❌ Invalid format. Use: Description $Amount [Date]\nExample: Meal $3.5 or Meal $3.5 15/03');
+    await bot.sendMessage(chatId, '❌ Invalid format. Use: Description $Amount [Date]\nExample: Meal $3.5 or Meal $3.5 15/03');
     return;
   }
 
   // Check for date parsing error
   if (expense.error) {
-    bot.sendMessage(chatId, `❌ ${expense.error}`);
+    await bot.sendMessage(chatId, `❌ ${expense.error}`);
     return;
   }
 
-  // Send "processing" message
-  bot.sendMessage(chatId, '🤖 Processing...');
-
-  // Use AI to determine category
-  const category = await categorizeExpense(expense.description);
-
-  // Get date - use custom date if provided, otherwise today
-  const date = expense.customDate || new Date().toISOString().split('T')[0];
-
+  const date = resolveDate(expense, msg);
 
   console.log('=== NEW MESSAGE ===');
   console.log('Description:', expense.description);
   console.log('Amount:', expense.amount);
   console.log('Date:', date);
-  console.log('Category:', category);
 
-
-  // Check if entry exists for this description today
+  // Same description on the same date already exists -> just add to it, no picker needed
   const existing = await findExistingEntry(expense.description, date);
-
   if (existing) {
-    // Update existing entry
-    const currentAmount = existing.properties.Total.number;
-    const newTotal = currentAmount + expense.amount;
+    await bot.sendMessage(chatId, await addToExisting(existing, expense));
+    return;
+  }
 
-    const success = await updateNotionEntry(existing.id, newTotal);
-
-    if (success) {
-      bot.sendMessage(chatId,
-        `✅ Updated!\n` +
-        `📝 ${expense.description}\n` +
-        `🏷️ ${category}\n` +
-        `💰 $${newTotal.toFixed(2)} total`
-      );
-    } else {
-      bot.sendMessage(chatId, '❌ Failed to update Notion. Please try again.');
+  // New entry -> ask for a category
+  await bot.sendMessage(
+    chatId,
+    `📝 ${expense.description}\n` +
+    `💰 $${expense.amount.toFixed(2)}\n` +
+    `📅 ${formatDateDisplay(date)}\n\n` +
+    `Pick a category:`,
+    {
+      reply_to_message_id: msg.message_id,
+      reply_markup: buildCategoryKeyboard()
     }
-  } else {
-    // Create new entry
+  );
+}
+
+// Guards against a quick double tap logging the same expense twice
+const inFlightPickers = new Set();
+
+async function handleCallbackQuery(query) {
+  const pickerMsg = query.message;
+  if (!pickerMsg) {
+    await bot.answerCallbackQuery(query.id);
+    return;
+  }
+
+  const chatId = pickerMsg.chat.id;
+  const messageId = pickerMsg.message_id;
+  const key = `${chatId}:${messageId}`;
+  const edit = (text) => bot.editMessageText(text, { chat_id: chatId, message_id: messageId });
+
+  if (inFlightPickers.has(key)) {
+    await bot.answerCallbackQuery(query.id, { text: 'Already saving…' });
+    return;
+  }
+
+  if (query.data === CANCEL_DATA) {
+    await bot.answerCallbackQuery(query.id, { text: 'Cancelled' });
+    await edit('🚫 Cancelled');
+    return;
+  }
+
+  if (!query.data?.startsWith(CATEGORY_PREFIX)) {
+    await bot.answerCallbackQuery(query.id);
+    return;
+  }
+
+  const category = query.data.slice(CATEGORY_PREFIX.length);
+  const original = pickerMsg.reply_to_message;
+  const expense = original ? parseExpense(original.text) : null;
+
+  if (!expense || expense.error) {
+    await bot.answerCallbackQuery(query.id, { text: 'Original message not found' });
+    await edit('⌛ Couldn\'t find the original expense message. Please send it again.');
+    return;
+  }
+
+  inFlightPickers.add(key);
+  try {
+    await bot.answerCallbackQuery(query.id, { text: `Saving as ${category}…` });
+    // Remove the buttons right away so they can't be tapped again
+    await edit(`⏳ Saving ${expense.description} as ${category}…`);
+
+    const date = resolveDate(expense, original);
+
+    // Re-check: an entry may have been created since the picker was shown
+    const existing = await findExistingEntry(expense.description, date);
+    if (existing) {
+      await edit(await addToExisting(existing, expense));
+      return;
+    }
+
     const success = await createNotionEntry(expense.description, category, expense.amount, date);
-
-    if (success) {
-      bot.sendMessage(chatId,
-        `✅ Logged!\n` +
-        `📝 ${expense.description}\n` +
-        `🏷️ ${category}\n` +
-        `💰 $${expense.amount.toFixed(2)}`
-      );
-    } else {
-      bot.sendMessage(chatId, '❌ Failed to save to Notion. Please check your database properties match the code.');
-    }
+    await edit(
+      success
+        ? `✅ Logged!\n` +
+          `📝 ${expense.description}\n` +
+          `🏷️ ${category}\n` +
+          `💰 $${expense.amount.toFixed(2)}\n` +
+          `📅 ${formatDateDisplay(date)}`
+        : '❌ Failed to save to Notion. Please check your database properties match the code.'
+    );
+  } finally {
+    inFlightPickers.delete(key);
   }
 }
 
 // Webhook endpoint
 app.post('/webhook', (req, res) => {
-  const msg = req.body.message;
+  const { message, callback_query: callbackQuery } = req.body;
 
-  if (msg && msg.text) {
-    handleMessage(msg);
+  if (message && message.text) {
+    handleMessage(message).catch(err => console.error('Error handling message:', err));
+  } else if (callbackQuery) {
+    handleCallbackQuery(callbackQuery).catch(err => console.error('Error handling callback:', err));
   }
 
   res.sendStatus(200);
