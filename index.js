@@ -19,56 +19,6 @@ const AVAILABLE_CATEGORIES = [
   'Beauty', 'Foods', 'Groceries', 'Education', 'Internet', 'Investment', 'Subscriptions', 'Sports'
 ];
 
-// Parse various date formats
-function parseDate(dateStr) {
-  try {
-    // Format 1: DD/MM (e.g., "15/03")
-    const ddmmMatch = dateStr.match(/^(\d{1,2})\/(\d{1,2})$/);
-    if (ddmmMatch) {
-      const day = parseInt(ddmmMatch[1]);
-      const month = parseInt(ddmmMatch[2]);
-      const year = new Date().getFullYear();
-
-      // Validate
-      if (day < 1 || day > 31 || month < 1 || month > 12) return null;
-
-      // Format as YYYY-MM-DD
-      return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-    }
-
-    // Format 2: DD/MM/YYYY (e.g., "15/03/2026")
-    const ddmmyyyyMatch = dateStr.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
-    if (ddmmyyyyMatch) {
-      const day = parseInt(ddmmyyyyMatch[1]);
-      const month = parseInt(ddmmyyyyMatch[2]);
-      const year = parseInt(ddmmyyyyMatch[3]);
-
-      // Validate
-      if (day < 1 || day > 31 || month < 1 || month > 12) return null;
-
-      // Format as YYYY-MM-DD
-      return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-    }
-
-    // Format 3: YYYY-MM-DD (e.g., "2026-03-15")
-    const isoMatch = dateStr.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
-    if (isoMatch) {
-      const year = parseInt(isoMatch[1]);
-      const month = parseInt(isoMatch[2]);
-      const day = parseInt(isoMatch[3]);
-
-      // Validate
-      if (day < 1 || day > 31 || month < 1 || month > 12) return null;
-
-      return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-    }
-
-    return null;
-  } catch (error) {
-    return null;
-  }
-}
-
 // Format date for display (DD/MM/YYYY)
 function formatDateDisplay(isoDate) {
   const [year, month, day] = isoDate.split('-');
@@ -76,45 +26,43 @@ function formatDateDisplay(isoDate) {
 }
 
 
-// Parse expense message
-function parseExpense(text) {
-  // First, check if text exists and is not empty
+// Build YYYY-MM-DD from parts, or null if the date doesn't exist (e.g. 31/02)
+function buildISODate(year, month, day) {
+  const d = new Date(year, month - 1, day);
+  if (d.getFullYear() !== year || d.getMonth() !== month - 1 || d.getDate() !== day) return null;
+  return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+// Parse expense message: "Description $Amount [Date]"
+//   Meals$5            -> date the message was sent
+//   Meals$5 24         -> 24th of the current month and year
+//   Meals$5 24/11      -> 24 November, current year
+//   Meals$5 24/11/2025 -> 24 November 2025
+// "Current" month/year come from sentAt (Telegram message timestamp, in seconds).
+// Returns { description, amount, date } or { error } or null if the format is wrong.
+function parseExpense(text, sentAt) {
   if (!text || typeof text !== 'string') return null;
 
-  // Match patterns: "Description $Amount [Date]"
-  // Supports: "Meal 3.5", "Meal $3.5", "Meal $3.5 15/03", "Meal $3.5 15/03/2026"
-  const match = text.match(/^(.+?)[\s:]*\$?(\d+\.?\d*)\s*(.*)$/i);
-
+  const match = text.trim().match(
+    /^(.+?)(?:[\s:]+\$?|\$)(\d+(?:\.\d+)?)(?:\s+(\d{1,2})(?:\/(\d{1,2})(?:\/(\d{4}))?)?)?$/
+  );
   if (!match) return null;
 
-  const description = match[1] ? match[1].trim() : null;
-  const amountStr = match[2] ? match[2].trim() : null;
-  const dateStr = match[3] ? match[3].trim() : '';
-  
-  // Validate description and amount exist
-  if (!description || !amountStr) return null;
-  
-  const amount = parseFloat(amountStr);
-  
-  // Validate amount is a valid number
-  if (isNaN(amount) || amount <= 0) return null;
-  
-  let date = null;
+  const description = match[1].trim();
+  const amount = parseFloat(match[2]);
+  if (!description || isNaN(amount) || amount <= 0) return null;
 
-  if (dateStr) {
-    // Try to parse the date
-    date = parseDate(dateStr);
-    if (!date) {
-      return { error: 'Invalid date format. Use: DD/MM or DD/MM/YYYY or YYYY-MM-DD' };
-    }
+  const sent = new Date(sentAt * 1000);
+  const day = match[3] ? parseInt(match[3], 10) : sent.getDate();
+  const month = match[4] ? parseInt(match[4], 10) : sent.getMonth() + 1;
+  const year = match[5] ? parseInt(match[5], 10) : sent.getFullYear();
+
+  const date = buildISODate(year, month, day);
+  if (!date) {
+    return { error: `Invalid date: ${String(day).padStart(2, '0')}/${String(month).padStart(2, '0')}/${year}` };
   }
 
-
-  return {
-    description: description,
-    amount: amount,
-    customDate: date  // null means use today
-  };
+  return { description, amount, date };
 }
 
 // Query Notion for existing entry
@@ -221,17 +169,6 @@ function buildCategoryKeyboard() {
   return { inline_keyboard: rows };
 }
 
-// Unix timestamp (seconds) -> YYYY-MM-DD in the server's local time zone (set TZ env var)
-function toISODate(unixSeconds) {
-  const d = new Date(unixSeconds * 1000);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-}
-
-// Date for an expense: explicit date if given, otherwise the day the message was sent
-function resolveDate(expense, msg) {
-  return expense.customDate || toISODate(msg.date);
-}
-
 // Add the amount to an existing Notion entry and build the reply text
 async function addToExisting(existing, expense) {
   const currentAmount = existing.properties.Total?.number || 0;
@@ -253,20 +190,19 @@ async function handleMessage(msg) {
   const chatId = msg.chat.id;
 
   // Parse the expense
-  const expense = parseExpense(msg.text);
+  const expense = parseExpense(msg.text, msg.date);
 
   if (!expense) {
-    await bot.sendMessage(chatId, '❌ Invalid format. Use: Description $Amount [Date]\nExample: Meal $3.5 or Meal $3.5 15/03');
+    await bot.sendMessage(chatId, '❌ Invalid format. Use: Description $Amount [Date]\nExamples: Meals$5 · Meals$5 24 · Meals$5 24/11 · Meals$5 24/11/2025');
     return;
   }
 
-  // Check for date parsing error
   if (expense.error) {
     await bot.sendMessage(chatId, `❌ ${expense.error}`);
     return;
   }
 
-  const date = resolveDate(expense, msg);
+  const { date } = expense;
 
   console.log('=== NEW MESSAGE ===');
   console.log('Description:', expense.description);
@@ -327,7 +263,7 @@ async function handleCallbackQuery(query) {
 
   const category = query.data.slice(CATEGORY_PREFIX.length);
   const original = pickerMsg.reply_to_message;
-  const expense = original ? parseExpense(original.text) : null;
+  const expense = original ? parseExpense(original.text, original.date) : null;
 
   if (!expense || expense.error) {
     await bot.answerCallbackQuery(query.id, { text: 'Original message not found' });
@@ -341,7 +277,7 @@ async function handleCallbackQuery(query) {
     // Remove the buttons right away so they can't be tapped again
     await edit(`⏳ Saving ${expense.description} as ${category}…`);
 
-    const date = resolveDate(expense, original);
+    const { date } = expense;
 
     // Re-check: an entry may have been created since the picker was shown
     const existing = await findExistingEntry(expense.description, date);
