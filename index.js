@@ -8,10 +8,9 @@ app.use(json());
 
 // Initialize clients
 const bot = new TelegramBot(process.env.TELEGRAM_BOT_TOKEN);
-const notion = new Client({ auth: process.env.NOTION_TOKEN });
 
 
-// Available categories in your Notion database
+// Available categories in each Notion database
 const AVAILABLE_CATEGORIES = [
   'Transportation', 'Phone Bills', 'Present', 'Electric Bill',
   'Medical', 'Utilities', 'Kitchen ware', 'Electronic', 'Trip',
@@ -19,43 +18,186 @@ const AVAILABLE_CATEGORIES = [
   'Beauty', 'Foods', 'Groceries', 'Education', 'Internet', 'Investment', 'Subscriptions', 'Sports'
 ];
 
+// ---------- Currencies ----------
+//
+// Each currency defines how amounts are typed and shown.
+//   prefix   - regex for the optional symbol typed before the amount
+//   amount   - regex for the number itself (one capture group is added around it)
+//   toNumber - converts the typed amount text to a number
+//   locale / fractionDigits - how amounts are displayed in replies
+const CURRENCIES = {
+  // Singapore dollar: dot is the decimal point -> "Meals$5", "Meals 5.50"
+  SGD: {
+    prefix: '\\$',
+    amount: '\\d+(?:\\.\\d+)?',
+    toNumber: (s) => parseFloat(s),
+    locale: 'en-SG',
+    fractionDigits: 2,
+    examples: 'Meals$5 · Meals$5 24 · Meals$5 24/11 · Meals$5 24/11/2025'
+  },
+  // Indonesian rupiah: dot is the thousands separator, "k" = thousand
+  //   "Makan 50000", "Makan 50.000", "Makan 50k", "Makan Rp50.000", "Makan Rp 50k"
+  IDR: {
+    prefix: 'Rp\\.?\\s*',
+    amount: '(?:\\d{1,3}(?:\\.\\d{3})+|\\d+)k?',
+    toNumber: (s) => {
+      const thousands = /k$/i.test(s);
+      const n = parseInt(s.replace(/k$/i, '').replace(/\./g, ''), 10);
+      return thousands ? n * 1000 : n;
+    },
+    locale: 'id-ID',
+    fractionDigits: 0,
+    examples: 'Makan 50.000 · Makan 50k 24 · Makan Rp50000 24/11 · Makan 50.000 24/11/2025'
+  }
+};
+
+function formatMoney(amount, currency) {
+  const c = CURRENCIES[currency];
+  return new Intl.NumberFormat(c.locale, {
+    style: 'currency',
+    currency,
+    minimumFractionDigits: c.fractionDigits,
+    maximumFractionDigits: c.fractionDigits
+  }).format(amount);
+}
+
+// ---------- Users ----------
+//
+// Each Telegram user logs to their own Notion database (same columns in each).
+// Configured with the USERS env var, a JSON array (one line on Render):
+//   [
+//     { "telegramId": 111, "notionToken": "ntn_...", "databaseId": "...", "timezone": "Asia/Singapore", "currency": "SGD" },
+//     { "telegramId": 222, "notionToken": "ntn_...", "databaseId": "...", "timezone": "Asia/Jakarta",   "currency": "IDR" }
+//   ]
+// To add someone, add an entry and save on Render: the bot restarts with it.
+
+function loadUsers() {
+  if (!process.env.USERS) {
+    throw new Error('USERS env var is not set. See the comment above loadUsers() for the format.');
+  }
+
+  let list;
+  try {
+    list = JSON.parse(process.env.USERS);
+  } catch (error) {
+    throw new Error(`USERS env var is not valid JSON: ${error.message}`);
+  }
+  if (!Array.isArray(list) || list.length === 0) {
+    throw new Error('USERS env var must be a non-empty JSON array');
+  }
+
+  const users = new Map();
+  list.forEach((u, i) => {
+    const label = `USERS entry #${i + 1}${u.telegramId ? ` (telegramId ${u.telegramId})` : ''}`;
+
+    for (const field of ['telegramId', 'notionToken', 'databaseId', 'timezone', 'currency']) {
+      if (!u[field]) throw new Error(`${label} is missing "${field}"`);
+    }
+    if (!CURRENCIES[u.currency]) {
+      throw new Error(`${label} has unsupported currency "${u.currency}". Supported: ${Object.keys(CURRENCIES).join(', ')}`);
+    }
+    try {
+      new Intl.DateTimeFormat('en', { timeZone: u.timezone });
+    } catch {
+      throw new Error(`${label} has invalid timezone "${u.timezone}" (use e.g. "Asia/Singapore")`);
+    }
+    if (users.has(String(u.telegramId))) {
+      throw new Error(`${label} is a duplicate telegramId`);
+    }
+
+    users.set(String(u.telegramId), {
+      telegramId: String(u.telegramId),
+      notion: new Client({ auth: u.notionToken }),
+      databaseId: u.databaseId,
+      dataSourceId: null, // looked up from the database on first use
+      timezone: u.timezone,
+      currency: u.currency
+    });
+  });
+  return users;
+}
+
+const USERS = loadUsers();
+console.log(`Loaded ${USERS.size} user(s): ${[...USERS.values()].map(u => `${u.telegramId} (${u.currency}, ${u.timezone})`).join(', ')}`);
+
+// "@username (id)" for logs
+function who(from) {
+  if (!from) return 'unknown sender';
+  const name = from.username ? `@${from.username}` : (from.first_name || 'no name');
+  return `${name} (${from.id})`;
+}
+
+// Telegram user -> their config, or null if they're not allowed
+function getUser(from) {
+  if (!from) return null;
+  return USERS.get(String(from.id)) || null;
+}
+
+// Notion queries need the data source ID; look it up from the database once
+async function getDataSourceId(user) {
+  if (!user.dataSourceId) {
+    const db = await user.notion.databases.retrieve({ database_id: user.databaseId });
+    user.dataSourceId = db.data_sources?.[0]?.id;
+    if (!user.dataSourceId) throw new Error(`No data source found for database ${user.databaseId}`);
+  }
+  return user.dataSourceId;
+}
+
+// ---------- Dates ----------
+
 // Format date for display (DD/MM/YYYY)
 function formatDateDisplay(isoDate) {
   const [year, month, day] = isoDate.split('-');
   return `${day}/${month}/${year}`;
 }
 
-
 // Build YYYY-MM-DD from parts, or null if the date doesn't exist (e.g. 31/02)
 function buildISODate(year, month, day) {
-  const d = new Date(year, month - 1, day);
-  if (d.getFullYear() !== year || d.getMonth() !== month - 1 || d.getDate() !== day) return null;
+  const d = new Date(Date.UTC(year, month - 1, day));
+  if (d.getUTCFullYear() !== year || d.getUTCMonth() !== month - 1 || d.getUTCDate() !== day) return null;
   return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
 }
 
-// Parse expense message: "Description $Amount [Date]"
+// Calendar date of a Unix timestamp (seconds) in the given time zone
+function dateInTimeZone(unixSeconds, timeZone) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone, year: 'numeric', month: 'numeric', day: 'numeric'
+  }).formatToParts(new Date(unixSeconds * 1000));
+  const get = (type) => parseInt(parts.find(p => p.type === type).value, 10);
+  return { year: get('year'), month: get('month'), day: get('day') };
+}
+
+// ---------- Parsing ----------
+
+// Parse expense message: "Description Amount [Date]"
 //   Meals$5            -> date the message was sent
 //   Meals$5 24         -> 24th of the current month and year
 //   Meals$5 24/11      -> 24 November, current year
 //   Meals$5 24/11/2025 -> 24 November 2025
-// "Current" month/year come from sentAt (Telegram message timestamp, in seconds).
+// The amount format depends on the user's currency (see CURRENCIES).
+// "Current" day/month/year come from sentAt (Telegram message timestamp, seconds)
+// in the user's time zone.
 // Returns { description, amount, date } or { error } or null if the format is wrong.
-function parseExpense(text, sentAt) {
+function parseExpense(text, sentAt, user) {
   if (!text || typeof text !== 'string') return null;
 
-  const match = text.trim().match(
-    /^(.+?)(?:[\s:]+\$?|\$)(\d+(?:\.\d+)?)(?:\s+(\d{1,2})(?:\/(\d{1,2})(?:\/(\d{4}))?)?)?$/
+  const c = CURRENCIES[user.currency];
+  const pattern = new RegExp(
+    `^(.+?)(?:[\\s:]+(?:${c.prefix})?|${c.prefix})(${c.amount})` +
+    `(?:\\s+(\\d{1,2})(?:\\/(\\d{1,2})(?:\\/(\\d{4}))?)?)?$`,
+    'i'
   );
+  const match = text.trim().match(pattern);
   if (!match) return null;
 
   const description = match[1].trim();
-  const amount = parseFloat(match[2]);
+  const amount = c.toNumber(match[2]);
   if (!description || isNaN(amount) || amount <= 0) return null;
 
-  const sent = new Date(sentAt * 1000);
-  const day = match[3] ? parseInt(match[3], 10) : sent.getDate();
-  const month = match[4] ? parseInt(match[4], 10) : sent.getMonth() + 1;
-  const year = match[5] ? parseInt(match[5], 10) : sent.getFullYear();
+  const today = dateInTimeZone(sentAt, user.timezone);
+  const day = match[3] ? parseInt(match[3], 10) : today.day;
+  const month = match[4] ? parseInt(match[4], 10) : today.month;
+  const year = match[5] ? parseInt(match[5], 10) : today.year;
 
   const date = buildISODate(year, month, day);
   if (!date) {
@@ -65,11 +207,13 @@ function parseExpense(text, sentAt) {
   return { description, amount, date };
 }
 
+// ---------- Notion ----------
+
 // Query Notion for existing entry
-async function findExistingEntry(description, date) {
+async function findExistingEntry(user, description, date) {
   try {
-    const response = await notion.dataSources.query({
-      data_source_id: process.env.DATASOURCE_ID,
+    const response = await user.notion.dataSources.query({
+      data_source_id: await getDataSourceId(user),
       filter: {
         and: [
           {
@@ -88,21 +232,20 @@ async function findExistingEntry(description, date) {
       }
     });
 
-    console.log(`Search results for "${description}" on ${date}:`, response.results.length);
-
+    console.log(`[${user.telegramId}] Search results for "${description}" on ${date}:`, response.results.length);
 
     return response.results.length > 0 ? response.results[0] : null;
   } catch (error) {
-    console.error('Error querying Notion:', error);
+    console.error(`[${user.telegramId}] Error querying Notion:`, error);
     return null;
   }
 }
 
 // Create new Notion entry
-async function createNotionEntry(description, category, amount, date) {
+async function createNotionEntry(user, description, category, amount, date) {
   try {
-    await notion.pages.create({
-      parent: { database_id: process.env.NOTION_DATABASE_ID },
+    await user.notion.pages.create({
+      parent: { database_id: user.databaseId },
       properties: {
         'Description': {
           title: [{ text: { content: description } }]
@@ -120,16 +263,16 @@ async function createNotionEntry(description, category, amount, date) {
     });
     return true;
   } catch (error) {
-    console.error('Error creating Notion entry:', error);
+    console.error(`[${user.telegramId}] Error creating Notion entry:`, error);
     console.error('Error details:', JSON.stringify(error, null, 2));
     return false;
   }
 }
 
 // Update existing Notion entry
-async function updateNotionEntry(pageId, newTotal) {
+async function updateNotionEntry(user, pageId, newTotal) {
   try {
-    await notion.pages.update({
+    await user.notion.pages.update({
       page_id: pageId,
       properties: {
         'Total': {
@@ -139,7 +282,7 @@ async function updateNotionEntry(pageId, newTotal) {
     });
     return true;
   } catch (error) {
-    console.error('Error updating Notion entry:', error);
+    console.error(`[${user.telegramId}] Error updating Notion entry:`, error);
     return false;
   }
 }
@@ -170,30 +313,40 @@ function buildCategoryKeyboard() {
 }
 
 // Add the amount to an existing Notion entry and build the reply text
-async function addToExisting(existing, expense) {
+async function addToExisting(user, existing, expense) {
   const currentAmount = existing.properties.Total?.number || 0;
-  const newTotal = currentAmount + expense.amount;
+  // Round to avoid floating point noise like 0.1 + 0.2 = 0.30000000000000004
+  const newTotal = Math.round((currentAmount + expense.amount) * 100) / 100;
   const category = existing.properties.Category?.select?.name;
 
-  const success = await updateNotionEntry(existing.id, newTotal);
+  const success = await updateNotionEntry(user, existing.id, newTotal);
   if (!success) return '❌ Failed to update Notion. Please try again.';
 
   return (
     `✅ Updated!\n` +
     `📝 ${expense.description}\n` +
     (category ? `🏷️ ${category}\n` : '') +
-    `💰 +$${expense.amount.toFixed(2)} → $${newTotal.toFixed(2)} total`
+    `💰 +${formatMoney(expense.amount, user.currency)} → ${formatMoney(newTotal, user.currency)} total`
   );
 }
+
+// ---------- Handlers ----------
 
 async function handleMessage(msg) {
   const chatId = msg.chat.id;
 
+  const user = getUser(msg.from);
+  if (!user) {
+    console.warn(`Rejected message from unauthorized user ${who(msg.from)}`);
+    await bot.sendMessage(chatId, `⛔ You're not authorized to use this bot.\nYour Telegram ID: ${msg.from?.id}`);
+    return;
+  }
+
   // Parse the expense
-  const expense = parseExpense(msg.text, msg.date);
+  const expense = parseExpense(msg.text, msg.date, user);
 
   if (!expense) {
-    await bot.sendMessage(chatId, '❌ Invalid format. Use: Description $Amount [Date]\nExamples: Meals$5 · Meals$5 24 · Meals$5 24/11 · Meals$5 24/11/2025');
+    await bot.sendMessage(chatId, `❌ Invalid format. Use: Description Amount [Date]\nExamples: ${CURRENCIES[user.currency].examples}`);
     return;
   }
 
@@ -205,14 +358,15 @@ async function handleMessage(msg) {
   const { date } = expense;
 
   console.log('=== NEW MESSAGE ===');
+  console.log('From:', who(msg.from));
   console.log('Description:', expense.description);
-  console.log('Amount:', expense.amount);
+  console.log('Amount:', expense.amount, user.currency);
   console.log('Date:', date);
 
   // Same description on the same date already exists -> just add to it, no picker needed
-  const existing = await findExistingEntry(expense.description, date);
+  const existing = await findExistingEntry(user, expense.description, date);
   if (existing) {
-    await bot.sendMessage(chatId, await addToExisting(existing, expense));
+    await bot.sendMessage(chatId, await addToExisting(user, existing, expense));
     return;
   }
 
@@ -220,7 +374,7 @@ async function handleMessage(msg) {
   await bot.sendMessage(
     chatId,
     `📝 ${expense.description}\n` +
-    `💰 $${expense.amount.toFixed(2)}\n` +
+    `💰 ${formatMoney(expense.amount, user.currency)}\n` +
     `📅 ${formatDateDisplay(date)}\n\n` +
     `Pick a category:`,
     {
@@ -237,6 +391,20 @@ async function handleCallbackQuery(query) {
   const pickerMsg = query.message;
   if (!pickerMsg) {
     await bot.answerCallbackQuery(query.id);
+    return;
+  }
+
+  const user = getUser(query.from);
+  if (!user) {
+    console.warn(`Rejected button tap from unauthorized user ${who(query.from)}`);
+    await bot.answerCallbackQuery(query.id, { text: "You're not authorized to use this bot." });
+    return;
+  }
+
+  // Only the person who sent the expense can pick its category
+  const original = pickerMsg.reply_to_message;
+  if (original?.from && original.from.id !== query.from.id) {
+    await bot.answerCallbackQuery(query.id, { text: "This isn't your expense." });
     return;
   }
 
@@ -262,8 +430,7 @@ async function handleCallbackQuery(query) {
   }
 
   const category = query.data.slice(CATEGORY_PREFIX.length);
-  const original = pickerMsg.reply_to_message;
-  const expense = original ? parseExpense(original.text, original.date) : null;
+  const expense = original ? parseExpense(original.text, original.date, user) : null;
 
   if (!expense || expense.error) {
     await bot.answerCallbackQuery(query.id, { text: 'Original message not found' });
@@ -280,19 +447,19 @@ async function handleCallbackQuery(query) {
     const { date } = expense;
 
     // Re-check: an entry may have been created since the picker was shown
-    const existing = await findExistingEntry(expense.description, date);
+    const existing = await findExistingEntry(user, expense.description, date);
     if (existing) {
-      await edit(await addToExisting(existing, expense));
+      await edit(await addToExisting(user, existing, expense));
       return;
     }
 
-    const success = await createNotionEntry(expense.description, category, expense.amount, date);
+    const success = await createNotionEntry(user, expense.description, category, expense.amount, date);
     await edit(
       success
         ? `✅ Logged!\n` +
           `📝 ${expense.description}\n` +
           `🏷️ ${category}\n` +
-          `💰 $${expense.amount.toFixed(2)}\n` +
+          `💰 ${formatMoney(expense.amount, user.currency)}\n` +
           `📅 ${formatDateDisplay(date)}`
         : '❌ Failed to save to Notion. Please check your database properties match the code.'
     );
